@@ -1,1 +1,171 @@
+"""
+Mountain hut energy system simulation with PyPSA
+PV + battery + heat pump + thermal storage + backup diesel generator.
+
+Everything is synthetic (weather, loads) so it runs standalone. Replace the
+"INPUT DATA" section with measured/forecast series for real studies.
+"""
+import numpy as np
 import pandas as pd
+import pypsa
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+# ----------------------------------------------------------------------------
+# PARAMETERS (edit these)
+# ----------------------------------------------------------------------------
+DAYS = 7
+START = "2025-01-10"          # winter week
+PV_KWP = 8.0                  # PV size [kW]
+BAT_KWH = 20.0                # battery energy [kWh]
+BAT_KW = 5.0                  # battery inverter power [kW]
+HP_KW_EL = 3.0                # heat pump electrical rating [kW]
+TANK_KWH = 15.0               # usable thermal storage [kWh_th]
+GEN_KW = 4.0                  # backup generator [kW_el]
+DIESEL_COST = 0.60            # [EUR/kWh_el] marginal cost incl. fuel & wear
+T_INDOOR = 18.0               # setpoint [degC]
+UA = 0.20                     # hut heat loss coefficient [kW/K]
+T_SUPPLY = 35.0               # heat pump supply temp [degC] (floor heating)
+
+rng = np.random.default_rng(42)
+snapshots = pd.date_range(START, periods=24 * DAYS, freq="h")
+hours = snapshots.hour.values
+day_idx = (snapshots.normalize() - snapshots[0].normalize()).days.values
+
+# ----------------------------------------------------------------------------
+# INPUT DATA (synthetic)
+# ----------------------------------------------------------------------------
+# Outdoor temperature: daily cycle + slow weather drift
+t_out = (-4
+         + 4 * np.sin(2 * np.pi * (hours - 9) / 24)
+         + np.repeat(rng.normal(0, 2.5, DAYS), 24))
+
+# PV capacity factor: short winter day (08-16h), random cloudiness per day
+daylight = np.clip(np.sin(np.pi * (hours - 8) / 8), 0, None)
+cloud = np.clip(np.repeat(rng.uniform(0.15, 1.0, DAYS), 24)
+                + rng.normal(0, 0.05, len(hours)), 0, 1)
+pv_pu = 0.65 * daylight * cloud          # alpine winter, high-ish yield
+
+# Electrical load: base + morning/evening peaks (cooking, lighting)
+el_load = (0.25
+           + 0.8 * np.exp(-0.5 * ((hours - 7.5) / 1.2) ** 2)
+           + 1.2 * np.exp(-0.5 * ((hours - 19) / 1.8) ** 2))
+
+# Space heating demand [kW_th]
+heat_load = np.clip(UA * (T_INDOOR - t_out), 0, None)
+
+# Heat pump COP (Carnot * quality factor), time-dependent
+dT = np.clip(T_SUPPLY - t_out, 5, None)
+cop = np.clip(0.45 * (T_SUPPLY + 273.15) / dT, 1.5, 4.5)
+
+# ----------------------------------------------------------------------------
+# NETWORK
+# ----------------------------------------------------------------------------
+n = pypsa.Network()
+n.set_snapshots(snapshots)
+
+n.add("Carrier", ["AC", "heat", "pv", "battery", "diesel", "heat pump",
+                  "thermal storage", "shedding"])
+
+n.add("Bus", "el", carrier="AC")
+n.add("Bus", "heat", carrier="heat")
+
+# Loads
+n.add("Load", "el_load", bus="el", p_set=pd.Series(el_load, snapshots))
+n.add("Load", "heat_load", bus="heat", p_set=pd.Series(heat_load, snapshots))
+
+# PV (can be curtailed: p_max_pu is an upper bound)
+n.add("Generator", "pv", bus="el", carrier="pv",
+      p_nom=PV_KWP, p_max_pu=pd.Series(pv_pu, snapshots), marginal_cost=0.0)
+
+# Battery
+n.add("StorageUnit", "battery", bus="el", carrier="battery",
+      p_nom=BAT_KW, max_hours=BAT_KWH / BAT_KW,
+      efficiency_store=0.95, efficiency_dispatch=0.95,
+      standing_loss=1e-4,
+      state_of_charge_initial=0.6 * BAT_KWH,
+      cyclic_state_of_charge=False)
+
+# Heat pump: electricity -> heat, efficiency = COP time series
+n.add("Link", "heat_pump", bus0="el", bus1="heat", carrier="heat pump",
+      p_nom=HP_KW_EL, efficiency=pd.Series(cop, snapshots))
+
+# Thermal storage (buffer tank / building mass)
+n.add("Store", "tank", bus="heat", carrier="thermal storage",
+      e_nom=TANK_KWH, e_initial=0.5 * TANK_KWH, e_cyclic=False,
+      standing_loss=0.005)
+
+# Backup generator
+n.add("Generator", "diesel", bus="el", carrier="diesel",
+      p_nom=GEN_KW, marginal_cost=DIESEL_COST)
+
+# Last-resort slack generators (show up if the design is undersized)
+n.add("Generator", "unserved_el", bus="el", carrier="shedding",
+      p_nom=100, marginal_cost=100)
+n.add("Generator", "unserved_heat", bus="heat", carrier="shedding",
+      p_nom=100, marginal_cost=50)
+
+# ----------------------------------------------------------------------------
+# SOLVE
+# ----------------------------------------------------------------------------
+if hasattr(n, "optimize"):                      # PyPSA >= 0.25
+    n.optimize(solver_name="highs")
+else:                                           # older PyPSA
+    n.lopf(solver_name="highs", pyomo=False)
+
+# ----------------------------------------------------------------------------
+# RESULTS
+# ----------------------------------------------------------------------------
+gen = n.generators_t.p
+pv_avail = PV_KWP * pv_pu
+pv_used = gen["pv"].sum()
+summary = {
+    "PV available [kWh]": pv_avail.sum(),
+    "PV used [kWh]": pv_used,
+    "PV curtailed [kWh]": pv_avail.sum() - pv_used,
+    "Diesel [kWh_el]": gen["diesel"].sum(),
+    "Diesel cost [EUR]": gen["diesel"].sum() * DIESEL_COST,
+    "Unserved electricity [kWh]": gen["unserved_el"].sum(),
+    "Unserved heat [kWh_th]": gen["unserved_heat"].sum(),
+    "Heat pump electricity [kWh]": n.links_t.p0["heat_pump"].sum(),
+    "Seasonal COP (week)": -n.links_t.p1["heat_pump"].sum()
+                           / n.links_t.p0["heat_pump"].sum(),
+    "Electric load [kWh]": el_load.sum(),
+    "Heat load [kWh_th]": heat_load.sum(),
+}
+print("\n=== Summary ===")
+for k, v in summary.items():
+    print(f"{k:32s} {v:10.1f}")
+
+# Plots
+fig, ax = plt.subplots(4, 1, figsize=(12, 11), sharex=True)
+
+ax[0].plot(snapshots, t_out, color="tab:blue")
+ax[0].set_ylabel("Outdoor temp [°C]")
+
+ax[1].stackplot(snapshots,
+                gen["pv"], gen["diesel"],
+                n.storage_units_t.p_dispatch["battery"],
+                labels=["PV", "Diesel", "Battery discharge"], alpha=0.8)
+ax[1].plot(snapshots, el_load + n.links_t.p0["heat_pump"]
+           + n.storage_units_t.p_store["battery"],
+           "k--", lw=1, label="Total demand (load + HP + charging)")
+ax[1].set_ylabel("Electric power [kW]")
+ax[1].legend(loc="upper right", ncol=2, fontsize=8)
+
+ax[2].plot(snapshots, n.storage_units_t.state_of_charge["battery"], label="Battery SOC")
+ax[2].set_ylabel("Battery [kWh]")
+ax2 = ax[2].twinx()
+ax2.plot(snapshots, n.stores_t.e["tank"], color="tab:red", label="Tank")
+ax2.set_ylabel("Thermal tank [kWh_th]", color="tab:red")
+ax[2].legend(loc="upper left", fontsize=8)
+
+ax[3].plot(snapshots, heat_load, label="Heat demand")
+ax[3].plot(snapshots, -n.links_t.p1["heat_pump"], label="Heat pump output")
+ax[3].set_ylabel("Heat [kW_th]")
+ax[3].legend(fontsize=8)
+
+plt.tight_layout()
+plt.savefig("hut_results.png", dpi=130)
+print("\nSaved plot to hut_results.png")
