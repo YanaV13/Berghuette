@@ -12,6 +12,12 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+# Lastprofil
+df = pd.read_csv('Starkenburger_Huette_Realistisch_Final (2).csv')
+network_1 = pypsa.Network()
+network_1.set_snapshots(df.index)
+network_1.snapshots
+
 # ----------------------------------------------------------------------------
 # PARAMETERS (edit these)
 # ----------------------------------------------------------------------------
